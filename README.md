@@ -66,8 +66,19 @@ EndfieldDirectLauncher.exe [启动器选项] [--] [游戏透传参数...]
 | *(无参数)* | 默认模式，静默启动（不弹出黑框控制台窗口）。 |
 | `--console` | 额外附加一个控制台窗口，实时输出详细执行流程与调试日志。 |
 | `--game-dir <目录>` | 指定 `Endfield.exe` 所在的目录路径（支持 `--game-dir=<目录>`）。 |
-| `-h`, `--help` | 输出英文命令行帮助信息与参数格式说明。 |
+| `--no-reshade` | 仅本次启动通过环境变量禁用 ReShade，适合使用 MaaEnd 等画面识别工具。 |
+| `--env NAME=VALUE` | 给游戏进程设置环境变量，可重复使用；也支持 `--env=NAME=VALUE`。 |
+| `--dry-run` | 记录准备使用的命令行和环境变量，不启动游戏。 |
+| `--no-popup` | 不显示消息框，适合脚本和无人值守运行。 |
+| `-h`, `--help` | 输出英文命令行帮助信息、版本号与参数格式说明。 |
 | `--` | 选项终止符，其后跟随的所有参数将原封不动透传给游戏。 |
+
+`--no-reshade` 只影响本次游戏进程，不修改 ReShade 或游戏文件。`--env` 中同名变量以最后一次设置为准。
+`--dry-run` 仍要求能找到 `Endfield.exe`，启动器也仍会请求管理员权限；可加 `--console` 查看输出。
+错误在没有控制台时默认弹窗，有控制台或指定 `--no-popup` 时只写日志/控制台。
+
+> [!WARNING]
+> 启动参数和环境变量覆盖值会写入日志；不要用 `--env` 传递密码等敏感信息。
 
 ### 2. 游戏参数透传（Unity 常用参数）
 
@@ -88,10 +99,18 @@ EndfieldDirectLauncher.exe -screen-width 1920 -screen-height 1080 -screen-fullsc
 
 # 启动器控制台调试并透传参数
 EndfieldDirectLauncher.exe --console -- -popupwindow -force-d3d11
+
+# 不启动游戏，检查禁用 ReShade 和游戏参数
+EndfieldDirectLauncher.exe --console --dry-run --no-reshade -popupwindow
+
+# 本次启动为游戏设置环境变量
+EndfieldDirectLauncher.exe --env FMT=1
 ```
 
 > [!TIP]
 > 在 Steam 库中右键快捷方式 → **属性** → **启动选项** 中，直接填入如 `-popupwindow -force-vulkan`，即可在 Steam 启动时自动生效。
+>
+> 上游在国服客户端测试时发现，`-force-d3d11` 虽可传入，但游戏可能自行退出；其他后端是否可用取决于游戏版本。
 
 ---
 
@@ -121,11 +140,11 @@ graph LR
     D -.->|崩溃/退出自动清理| B
 ```
 
-1. **借用合法签名**：从游戏目录就地取材，复制带有官方发行商签名的可执行文件（优先使用 `PlatformProcess.exe`）至 `%TEMP%\EndfieldDirectLauncher\Games.exe`。
+1. **借用合法签名**：从游戏目录就地取材，复制带有官方发行商签名的可执行文件（优先使用 `PlatformProcess.exe`）至 `%TEMP%\EndfieldDirectLauncher\<PID>\Games.exe`；每次启动使用独立目录，避免文件占用冲突。
 2. **挂起伪父进程**：以 `CREATE_SUSPENDED` 模式启动该临时副本，不执行其任何代码。
 3. **设置父进程属性**：通过 Win32 API `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_PARENT_PROCESS)`，将挂起的 `Games.exe` 指定为游戏的新建父进程。
 4. **拉起游戏本体**：以该属性调用 `CreateProcessW` 启动 `Endfield.exe`，内核向游戏报告的父进程即为带合法签名的 `Games.exe`，顺利通过所有检测。
-5. **内核级 Job 守护**：游戏拉起后，将临时进程绑定至带有 `KILL_ON_JOB_CLOSE` 的 Windows Job 对象。无论启动器正常退出还是被强制结束，内核均会自动终止占位进程并清理临时文件。
+5. **内核级 Job 守护**：游戏拉起后，将临时进程绑定至带有 `KILL_ON_JOB_CLOSE` 的 Windows Job 对象。启动器退出或被强制结束时，内核会终止占位进程；正常退出时启动器还会删除临时文件。
 
 ### 3. 对照实验验证
 
@@ -158,7 +177,7 @@ graph LR
 直接启动器不包含游戏下载与热更模块。当游戏提示客户端版本落后时，请先启动一次官方启动器完成更新，更新完成后再继续使用本程序启动。
 
 ### 遇到报错或启动异常如何排查？
-程序每次运行都会在 exe 同级目录下追加生成 `EndfieldDirectLauncher.log` 日志文件，记录毫秒级时间戳、父进程 PID、游戏 PID、启动参数以及 Win32 错误码。亦可通过命令行传入 `--console` 查看实时调试输出。
+程序每次运行都会在 exe 同级目录下追加 `EndfieldDirectLauncher.log`，记录版本、实际收到的参数、毫秒级时间戳、进程 PID 和错误信息。日志达到 1 MiB 时轮转为 `EndfieldDirectLauncher.log.old`（覆盖旧文件）。亦可传入 `--console` 查看实时输出。日志包含参数及环境变量覆盖值，分享前请检查并删除敏感信息。
 
 ---
 
@@ -172,6 +191,13 @@ graph LR
   cargo build --release
   ```
 - 编译产物位于 `target/release/EndfieldDirectLauncher.exe`。
+- 普通权限下运行测试（PowerShell）：
+  ```powershell
+  $env:EFDL_TEST_NO_MANIFEST = "1"
+  cargo test
+  Remove-Item Env:EFDL_TEST_NO_MANIFEST
+  ```
+  测试构建临时关闭管理员清单以避免 Windows 740 错误；正常构建前请确保已移除该环境变量。
 
 ### GitHub 构建来源存证验证 (Attestations)
 
