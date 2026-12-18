@@ -1,216 +1,255 @@
-# EndfieldDirectLauncher
-
-<img src="assets/icon.png" width="120" align="right" alt="图标">
-
-绕过《明日方舟：终末地》官方启动器，直接启动 `Endfield.exe` 进入游戏。
-
-把 `EndfieldDirectLauncher.exe` 放到游戏目录（与 `Endfield.exe` 同一层）双击即可，
-**不需要**先开鹰角启动器，也不会弹出启动器界面。
+<div align="center">
+  <img src="assets/icon.png" alt="EndfieldDirectLauncher Logo" width="128" height="128" />
+  <h1>EndfieldDirectLauncher</h1>
+  <p>Bypass the official Arknights: Endfield launcher and start Endfield.exe directly to enter the game.</p>
+  <p>
+    <img src="https://img.shields.io/badge/Rust-18181B?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
+    <img src="https://img.shields.io/badge/Windows_x64_%7C_ARM64-18181B?style=flat-square" alt="Windows x64 | ARM64" />
+    <img src="https://img.shields.io/badge/MIT-18181B?style=flat-square" alt="MIT" />
+  </p>
+  <p>
+    <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja-JP.md">日本語</a>
+  </p>
+  <p>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/epigraph-en-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/epigraph-en-light.svg" />
+      <img src="assets/epigraph-en-light.svg" alt="There's no preordained path where one shall walk, nor predestined fate which one shall suffer." width="720" />
+    </picture>
+    <br />
+    <sub>“There's no preordained path where one shall walk, nor predestined fate which one shall suffer.” — Gitano</sub>
+  </p>
+</div>
 
 ---
 
-## 快速使用
+Place `EndfieldDirectLauncher.exe` in the game directory, alongside `Endfield.exe`, and double-click it. You do **not** need to open the Hypergryph launcher first, and no launcher window will appear.
 
-### 1. 下载与放置
+## Features
 
-从仓库 [Releases](../../releases) 下载对应架构的可执行文件：
-- **常规 PC (x64)**：下载 `EndfieldDirectLauncher.exe`（或 `EndfieldDirectLauncher-x64.exe`）
-- **ARM64 设备 (骁龙 X Elite / Surface 等)**：下载 `EndfieldDirectLauncher-arm64.exe`
+- **Direct launch**: Skip the Hypergryph launcher UI and enter the game with a double-click.
+- **Argument forwarding**: Arguments and environment variables not reserved by the launcher are passed to the game unchanged, so Unity options such as `-popupwindow` and `-force-vulkan` can be used directly.
+- **Steam-friendly**: Add it as a non-Steam game and Steam reports the game as running until it closes. `steam_appid.txt` is cleaned up after exit to avoid broken shortcut tracking.
+- **Controlled lifetime**: A Windows Job object binds the temporary process, so it is cleaned up when the launcher exits or is forcibly terminated.
+- **Zero modification**: The launcher does not read, write, or patch game binaries, DLLs, or assets, and does not inject code into the game process.
+- **Diagnostics**: `--console` streams execution details, and the rolling log records arguments, PIDs, and errors.
 
-将下载的程序放入游戏根目录（即与 `Endfield.exe` 同一级）：
+## Architecture
+
+### 1. Official Launch Verification
+
+The game does not verify the registry or launch arguments. Its protection logic lives in `OneChannelLC.dll` (the Launch Check module) in the game directory. During SDK initialization, it obtains the parent process image through a Toolhelp snapshot and performs a **strict two-part check**:
+
+| Check | Rule | Failure error |
+| :--- | :--- | :--- |
+| **Image name** | The filename must be exactly `Games.exe` (the official launch helper) | `errorCode: 10100` (`Not found matched name`) |
+| **Digital signature** | The image must carry a valid Authenticode signature from the publisher | `errorCode: 10101` (`TRUST_E_NOSIGNATURE` / `0x800B0100`) |
+
+If either check fails, the game blocks loading and displays a message asking the player to start it with the official launcher.
+
+### 2. Parent Process Spoofing
+
+The check only inspects the parent process filename and digital signature; it does **not** restrict the parent process path. This launcher therefore passes the check through lossless parent process spoofing:
+
+```mermaid
+graph LR
+    A["EndfieldDirectLauncher.exe"] -->|1. Copy signed exe and suspend| B["%TEMP%\\...\\Games.exe<br/>(CREATE_SUSPENDED)"]
+    A -->|2. Set nominal parent| C["Endfield.exe<br/>(game executable)"]
+    B -.->|3. Kernel reports this parent to the game| C
+    A -->|4. Bind lifetime| D["Job Object<br/>(KILL_ON_JOB_CLOSE)"]
+    D -.->|Cleanup on crash/exit| B
+```
+
+1. **Borrow a valid signature**: Copy a publisher-signed executable from the game directory (prefer `PlatformProcess.exe`) to `%TEMP%\EndfieldDirectLauncher\<PID>\Games.exe`; each launch uses a separate directory to avoid file-lock conflicts.
+2. **Suspend the fake parent**: Start the temporary copy with `CREATE_SUSPENDED` and do not execute any of its code.
+3. **Set the parent attribute**: Use the Win32 API `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_PARENT_PROCESS)` to designate the suspended `Games.exe` as the new parent for the game.
+4. **Start the game**: Call `CreateProcessW` with that attribute to launch `Endfield.exe`. The kernel reports the legitimately signed `Games.exe` as the parent, so all checks pass.
+5. **Kernel-level Job guard**: After the game starts, bind the temporary process to a Windows Job object with `KILL_ON_JOB_CLOSE`. If the launcher exits or is forcibly terminated, the kernel terminates the placeholder process; on normal exit, the launcher also deletes the temporary files.
+
+### 3. Controlled Experiment
+
+| Launch method / forged fixture | Check result | Final game state |
+| :--- | :--- | :--- |
+| Double-click `Endfield.exe` directly | `errorCode: 10100` (parent name is not `Games.exe`) | Error dialog, game refuses to start |
+| Launcher spoofs itself as `Games.exe` | `errorCode: 10101` (no official digital signature) | Error dialog, game refuses to start |
+| Rename Microsoft-signed `notepad.exe` | `errorCode: 10101` (signature is not from the game publisher) | Error dialog, game refuses to start |
+| **This launcher (copies the official signed file from the same directory)** | **Check passes (`code: 0`)** | **Game renders normally (`HGCreateSwapchain`)** |
+
+## Repository Structure
+
+```text
+EndfieldDirectLauncher/
+├── src/main.rs           # Main program: launch-check bypass, argument parsing, process management
+├── assets/
+│   ├── icon.png          # README icon
+│   ├── app.ico           # Executable icon resource
+│   ├── extract-icon.py   # Icon processing script
+│   └── epigraph-en-*.svg # README epigraph (light/dark)
+├── build.rs              # Compiles the icon resource
+├── Cargo.toml
+├── Cargo.lock
+├── README.md             # English
+├── README.zh-CN.md       # 简体中文
+├── README.ja-JP.md       # 日本語
+└── LICENSE
+```
+
+## Quick Start
+
+### 1. Installation
+
+Download the executable for your architecture from the repository [Releases](../../releases):
+- **Standard PC (x64)**: Download `EndfieldDirectLauncher.exe` (or `EndfieldDirectLauncher-x64.exe`).
+- **ARM64 devices (Snapdragon X Elite / Surface, etc.)**: Download `EndfieldDirectLauncher-arm64.exe`.
+
+Place the downloaded program in the game root directory (the same level as `Endfield.exe`):
 
 ```text
 Hypergryph Launcher/games/Endfield Game/
-├── Endfield.exe                # 游戏本体
-├── EndfieldDirectLauncher.exe  # 👈 放在这里
-├── PlatformProcess.exe         # 官方签名助手（本程序借用其签名）
+├── Endfield.exe                # Game executable
+├── EndfieldDirectLauncher.exe  # 👈 Place it here
+├── PlatformProcess.exe         # Official signing helper (its signature is borrowed)
 └── ...
 ```
 
-### 2. 双击直接启动
+### 2. Double-click to Launch
 
-- 直接双击 `EndfieldDirectLauncher.exe`。
-- 首次启动会弹出 UAC 管理员提权确认框（因为游戏本体强制要求管理员权限），确认后直接进入游戏。
-- 游戏退出后，启动器会自动完成垃圾清理并安全退出。
+- Double-click `EndfieldDirectLauncher.exe`.
+- The first launch shows a UAC elevation prompt because the game requires administrator privileges. Confirm it to enter the game.
+- After the game exits, the launcher cleans up temporary resources and exits safely.
 
 > [!TIP]
-> **关于游戏更新**：直接启动器不具备游戏下载/补丁更新功能。当游戏提示客户端版本落后时，请先启动一次官方启动器完成热更或下载，更新完毕后继续使用本程序启动。
+> **Game updates**: The direct launcher does not download the game or install patches. If the game reports an outdated client, start the official launcher once to finish the hot update or download, then continue using this launcher.
 
----
+### 3. Steam Integration
 
-## Steam 整合指南
-
-1. 打开 Steam，点击左下角 **添加游戏** → **添加非 Steam 游戏...**。
-2. 浏览选中游戏目录中的 `EndfieldDirectLauncher.exe` 并添加。
-3. 在 Steam 库中直接点击“开始游戏”，Steam 会持续显示「运行中」直到游戏完全关闭。
+1. Open Steam and click **Add a Game** → **Add a Non-Steam Game...** in the lower-left corner.
+2. Browse to `EndfieldDirectLauncher.exe` in the game directory and add it.
+3. Click **Play** in your Steam library. Steam shows the game as running until it closes completely.
 
 > [!NOTE]
-> **Steam 库闪退排查（`steam_appid.txt` 问题）**：
-> 如果在 Steam 点击启动后状态仅闪烁一下就消失，是因为此前启动游戏时生成了包含官方 AppID 的 `steam_appid.txt` 文件，导致 Steam 跟踪错乱。
-> 本程序会在游戏退出时自动清理该文件；若首次遇到此问题，**手动删除游戏目录中的 `steam_appid.txt` 后重新通过 Steam 启动一次**即可恢复正常。
+> **Steam library status disappears (`steam_appid.txt` issue)**:
+> If the status flashes and disappears immediately after launching from Steam, an earlier game launch created a `steam_appid.txt` file containing the official AppID, which confuses Steam's tracking.
+> This launcher automatically removes that file when the game exits. If this happens on the first launch, **manually delete `steam_appid.txt` from the game directory and start the game through Steam once more** to restore normal behavior.
 
----
+## Command Reference
 
-## 命令行与参数透传
-
-程序支持命令行调用，并支持将所有非专有参数**无缝透传给游戏（Unity 引擎）**：
+The launcher supports command-line invocation and forwards all non-reserved arguments **seamlessly to the game (Unity engine)**:
 
 ```text
-EndfieldDirectLauncher.exe [启动器选项] [--] [游戏透传参数...]
+EndfieldDirectLauncher.exe [launcher options] [--] [game arguments...]
 ```
 
-### 1. 启动器选项
+### 1. Launcher Options
 
-| 参数 | 说明 |
+| Option | Description |
 | :--- | :--- |
-| *(无参数)* | 默认模式，静默启动（不弹出黑框控制台窗口）。 |
-| `--console` | 额外附加一个控制台窗口，实时输出详细执行流程与调试日志。 |
-| `--game-dir <目录>` | 指定 `Endfield.exe` 所在的目录路径（支持 `--game-dir=<目录>`）。 |
-| `--no-reshade` | 仅本次启动通过环境变量禁用 ReShade，适合使用 MaaEnd 等画面识别工具。 |
-| `--env NAME=VALUE` | 给游戏进程设置环境变量，可重复使用；也支持 `--env=NAME=VALUE`。 |
-| `--dry-run` | 记录准备使用的命令行和环境变量，不启动游戏。 |
-| `--no-popup` | 不显示消息框，适合脚本和无人值守运行。 |
-| `-h`, `--help` | 输出英文命令行帮助信息、版本号与参数格式说明。 |
-| `--` | 选项终止符，其后跟随的所有参数将原封不动透传给游戏。 |
+| *(no arguments)* | Default mode: launch silently without opening a console window. |
+| `--console` | Attach an additional console window and stream detailed execution steps and debug logs in real time. |
+| `--game-dir <directory>` | Specify the directory containing `Endfield.exe` (also supports `--game-dir=<directory>`). |
+| `--no-reshade` | Disable ReShade for this launch only through an environment variable; useful with image-recognition tools such as MaaEnd. |
+| `--env NAME=VALUE` | Set an environment variable for the game process; can be repeated, and `--env=NAME=VALUE` is also supported. |
+| `--dry-run` | Record the command line and environment variables that would be used without starting the game. |
+| `--no-popup` | Do not show message boxes; suitable for scripts and unattended runs. |
+| `-h`, `--help` | Print the English command-line help, version, and argument format. |
+| `--` | Option terminator; all following arguments are passed through to the game unchanged. |
 
-`--no-reshade` 只影响本次游戏进程，不修改 ReShade 或游戏文件。`--env` 中同名变量以最后一次设置为准。
-`--dry-run` 仍要求能找到 `Endfield.exe`，启动器也仍会请求管理员权限；可加 `--console` 查看输出。
-错误在没有控制台时默认弹窗，有控制台或指定 `--no-popup` 时只写日志/控制台。
+`--no-reshade` affects only the current game process and does not modify ReShade or game files. If the same variable is set more than once with `--env`, the last value wins.
+`--dry-run` still requires `Endfield.exe` to be found, and the launcher still requests administrator privileges; add `--console` to view the output.
+Errors are shown in a message box by default when no console is attached; with a console or `--no-popup`, errors are written only to the log/console.
 
 > [!WARNING]
-> 启动参数和环境变量覆盖值会写入日志；不要用 `--env` 传递密码等敏感信息。
+> Launch arguments and environment variable overrides are written to the log; do not pass passwords or other sensitive information with `--env`.
 
-### 2. 游戏参数透传（Unity 常用参数）
+### 2. Game Argument Forwarding (Common Unity Options)
 
-任何未被启动器占用的参数（如单个 `-` 开头的 Unity 参数）均会自动拼接到游戏启动命令行中：
+Any argument not reserved by the launcher (such as a Unity option beginning with a single `-`) is automatically appended to the game's launch command line:
 
 ```bash
-# 无边框窗口全屏模式
+# Borderless fullscreen window mode
 EndfieldDirectLauncher.exe -popupwindow
 
-# 强制使用 DirectX 11 后端（游戏官方默认走 Vulkan）
+# Force the DirectX 11 backend (the game officially defaults to Vulkan)
 EndfieldDirectLauncher.exe -force-d3d11
 
-# 显式指定 Vulkan 后端
+# Explicitly select the Vulkan backend
 EndfieldDirectLauncher.exe -force-vulkan
 
-# 自定义分辨率与全屏状态
+# Custom resolution and fullscreen state
 EndfieldDirectLauncher.exe -screen-width 1920 -screen-height 1080 -screen-fullscreen 0
 
-# 启动器控制台调试并透传参数
+# Launcher console diagnostics with argument forwarding
 EndfieldDirectLauncher.exe --console -- -popupwindow -force-d3d11
 
-# 不启动游戏，检查禁用 ReShade 和游戏参数
+# Check ReShade disabling and game arguments without starting the game
 EndfieldDirectLauncher.exe --console --dry-run --no-reshade -popupwindow
 
-# 本次启动为游戏设置环境变量
+# Set an environment variable for this launch
 EndfieldDirectLauncher.exe --env FMT=1
 ```
 
 > [!TIP]
-> 在 Steam 库中右键快捷方式 → **属性** → **启动选项** 中，直接填入如 `-popupwindow -force-vulkan`，即可在 Steam 启动时自动生效。
+> In the Steam library, right-click the shortcut → **Properties** → **Launch Options** and enter something like `-popupwindow -force-vulkan`; it will take effect automatically when Steam launches the game.
 >
-> 上游在国服客户端测试时发现，`-force-d3d11` 虽可传入，但游戏可能自行退出；其他后端是否可用取决于游戏版本。
+> Upstream testing on the Chinese client found that `-force-d3d11` is accepted but the game may exit on its own; availability of other backends depends on the game version.
 
----
+## Frequently Asked Questions (FAQ)
 
-## 工作原理
+### Does the launcher modify game files? Is there a risk of account suspension?
+- **Zero modification**: The program does not read, write, or patch any game binary, DLL, or game asset, and does not inject any code.
+- **No scanning**: After launch, it only waits on the game process handle and does not poll or scan the game process in the background, so it does not conflict with the anti-cheat system (ACE).
+- *Note: Bypassing the official launcher is not officially supported. Please understand and accept the risks yourself.*
 
-### 1. 官方启动校验机制
+### Why must it request administrator privileges?
+The game executable `Endfield.exe` declares `requireAdministrator` in its application manifest (it runs at a high integrity level). A normal-privilege process cannot directly start a high-integrity process (it would raise Win32 error 740, `ERROR_ELEVATION_REQUIRED`). This program declares administrator privileges in its own manifest, so the system performs a one-time elevation before launch, keeping the process lifetime controlled and Steam status working normally.
 
-游戏启动并不校验注册表或启动参数，其防护逻辑封装在游戏目录的 `OneChannelLC.dll`（Launch Check 模块）中。在 SDK 初始化阶段，它会通过 Toolhelp 快照获取父进程映像，并执行**严格的双重校验**：
+### Why does the Steam library show the game as stopped after a brief flash?
+While running, the game leaves a `steam_appid.txt` file recording the official AppID (`457962`) in the directory, which misaligns Steam shortcut tracking. This program **automatically removes** that file when the game exits. If you encounter this problem for the first time, **manually delete `steam_appid.txt` from the game directory and start the game through Steam once more** to restore normal behavior.
 
-| 校验项 | 校验规则 | 未通过报错 |
-| :--- | :--- | :--- |
-| **映像名称** | 文件名必须严格为 `Games.exe`（官方启动助手） | `errorCode: 10100` (`Not found matched name`) |
-| **数字签名** | 映像必须带有发行商的有效 Authenticode 签名 | `errorCode: 10101` (`TRUST_E_NOSIGNATURE` / `0x800B0100`) |
+### Why doesn't the Steam overlay work?
+Because the game is forced to run with administrator privileges (High Integrity), while the Steam client runs with normal privileges by default, the Windows kernel security mechanism prevents a lower-privilege process from injecting a DLL (`GameOverlayRenderer64.dll`) into a higher-privilege process. This is a system security limitation; use a graphics-driver overlay (such as NVIDIA `Alt+Z`) or the game's built-in screenshot key instead.
 
-任一校验未通过，游戏均会阻断加载并提示「请用官方启动器启动」。
+### What should I do when the game receives a new version?
+The direct launcher does not include game downloading or hot-update modules. If the game reports an outdated client, start the official launcher once to complete the update, then continue using this launcher.
 
-### 2. 父进程欺骗（Parent Process Spoofing）
+### How do I troubleshoot errors or launch failures?
+Each run appends to `EndfieldDirectLauncher.log` next to the exe, recording the version, actual arguments received, millisecond timestamps, process PIDs, and error information. When the log reaches 1 MiB, it rotates to `EndfieldDirectLauncher.log.old` (overwriting the old file). You can also pass `--console` for live output. The log contains arguments and environment variable overrides; check and remove sensitive information before sharing it.
 
-校验模块仅检查父进程的文件名与数字签名，**不限制父进程所在的路径**。因此，本程序通过无损的父进程欺骗机制完成放行：
+## Build Verification
 
-```mermaid
-graph LR
-    A["EndfieldDirectLauncher.exe"] -->|1. 复制官方签名 exe 并挂起| B["%TEMP%\\...\\Games.exe<br/>(CREATE_SUSPENDED)"]
-    A -->|2. 指定名义父进程| C["Endfield.exe<br/>(游戏本体)"]
-    B -.->|3. 内核向游戏报告该父进程| C
-    A -->|4. 绑定生命周期| D["Job Object<br/>(KILL_ON_JOB_CLOSE)"]
-    D -.->|崩溃/退出自动清理| B
-```
+### Local Build
 
-1. **借用合法签名**：从游戏目录就地取材，复制带有官方发行商签名的可执行文件（优先使用 `PlatformProcess.exe`）至 `%TEMP%\EndfieldDirectLauncher\<PID>\Games.exe`；每次启动使用独立目录，避免文件占用冲突。
-2. **挂起伪父进程**：以 `CREATE_SUSPENDED` 模式启动该临时副本，不执行其任何代码。
-3. **设置父进程属性**：通过 Win32 API `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_PARENT_PROCESS)`，将挂起的 `Games.exe` 指定为游戏的新建父进程。
-4. **拉起游戏本体**：以该属性调用 `CreateProcessW` 启动 `Endfield.exe`，内核向游戏报告的父进程即为带合法签名的 `Games.exe`，顺利通过所有检测。
-5. **内核级 Job 守护**：游戏拉起后，将临时进程绑定至带有 `KILL_ON_JOB_CLOSE` 的 Windows Job 对象。启动器退出或被强制结束时，内核会终止占位进程；正常退出时启动器还会删除临时文件。
-
-### 3. 对照实验验证
-
-| 启动方式 / 伪造夹具 | 校验结果 | 游戏最终状态 |
-| :--- | :--- | :--- |
-| 直接双击 `Endfield.exe` | 报 `errorCode: 10100`（父进程名非 `Games.exe`） | 弹窗报错，拒绝进入 |
-| 启动器自身伪造为 `Games.exe` | 报 `errorCode: 10101`（无官方数字签名） | 弹窗报错，拒绝进入 |
-| 微软已签名的 `notepad.exe` 改名 | 报 `errorCode: 10101`（签名非游戏发行商） | 弹窗报错，拒绝进入 |
-| **本程序（提取同目录下官方签名副本）** | **校验通过 (`code: 0`)** | **正常进入渲染 (`HGCreateSwapchain`)** |
-
----
-
-## 常见问题 (FAQ)
-
-### 会修改游戏文件吗？有封号风险吗？
-- **零修改**：程序不读写、不 Patch 任何游戏二进制文件、DLL 或游戏资产，也不注入任何代码。
-- **免扫描**：启动后仅等待游戏进程句柄，不在后台轮询扫描游戏进程，不会与反作弊系统（ACE）发生扫描冲突。
-- *注：绕过官方启动器非官方支持行为，请自行了解并承担风险。*
-
-### 为什么必须请求管理员权限？
-游戏本体 `Endfield.exe` 在应用清单中声明了 `requireAdministrator`（以高完整性级别运行）。普通权限进程无法直接拉起高完整性进程（会抛出 Win32 740 错误 `ERROR_ELEVATION_REQUIRED`）。本程序在自身清单中声明管理员权限，使系统在启动前完成一次性提权，确保进程生命周期受控且 Steam 状态能正常维持。
-
-### Steam 库里只闪烁一下就显示已停止？
-游戏运行时会在目录中留下记录官方 AppID（`457962`）的 `steam_appid.txt`，导致 Steam 快捷方式的追踪错位。本程序在游戏退出时会**自动清理**该文件。若初次遇到此问题，**手动删除游戏目录中的 `steam_appid.txt` 后重新通过 Steam 启动一次**即可恢复正常。
-
-### Steam 覆盖层（Shift+Tab）与 F12 截图为什么无法使用？
-由于游戏强制以管理员权限（High Integrity）运行，而 Steam 客户端默认以普通权限运行，Windows 内核安全机制禁止低权限进程向高权限进程注入 DLL（`GameOverlayRenderer64.dll`）。此为系统安全机制限制，建议使用显卡驱动覆盖层（如 NVIDIA `Alt+Z`）或游戏内置截图键。
-
-### 游戏出新版本更新时怎么办？
-直接启动器不包含游戏下载与热更模块。当游戏提示客户端版本落后时，请先启动一次官方启动器完成更新，更新完成后再继续使用本程序启动。
-
-### 遇到报错或启动异常如何排查？
-程序每次运行都会在 exe 同级目录下追加 `EndfieldDirectLauncher.log`，记录版本、实际收到的参数、毫秒级时间戳、进程 PID 和错误信息。日志达到 1 MiB 时轮转为 `EndfieldDirectLauncher.log.old`（覆盖旧文件）。亦可传入 `--console` 查看实时输出。日志包含参数及环境变量覆盖值，分享前请检查并删除敏感信息。
-
----
-
-## 从源码构建与验证
-
-### 本地构建
-
-- 环境要求：Rust 工具链（MSVC target）与 Windows 10/11 SDK（需要自带的 `rc.exe` 编译图标资源）。
-- 构建命令：
+- Requirements: Rust toolchain (MSVC target) and the Windows 10/11 SDK (`rc.exe` is needed to compile the icon resource).
+- Build command:
   ```bash
   cargo build --release
   ```
-- 编译产物位于 `target/release/EndfieldDirectLauncher.exe`。
-- 普通权限下运行测试（PowerShell）：
+- The build output is `target/release/EndfieldDirectLauncher.exe`.
+- Run tests without administrator privileges (PowerShell):
   ```powershell
   $env:EFDL_TEST_NO_MANIFEST = "1"
   cargo test
   Remove-Item Env:EFDL_TEST_NO_MANIFEST
   ```
-  测试构建临时关闭管理员清单以避免 Windows 740 错误；正常构建前请确保已移除该环境变量。
+  The test build temporarily disables the administrator manifest to avoid Windows error 740; make sure the environment variable is removed before a normal build.
 
-### GitHub 构建来源存证验证 (Attestations)
+### GitHub Build Provenance Attestations
 
-本项目的 Releases 产物在 GitHub Actions 云端编译时已自动签署构建来源存证，可通过 GitHub CLI 检验防篡改：
+Release artifacts for this project are built in GitHub Actions and automatically signed with build provenance attestations. Verify them against tampering with the GitHub CLI:
 
 ```bash
 gh attestation verify EndfieldDirectLauncher.exe --repo preca-hoshino/EndfieldDirectLauncher
 ```
 
----
+## Known Limitations
 
-## 开源协议与版权声明
+- **No game updates**: The direct launcher does not download the game or apply hot updates. If the client is outdated, use the official launcher to finish the update first.
+- **Windows only**: Only Windows x64 and ARM64 builds are provided. The program depends on Win32 APIs; no macOS or Linux builds are available.
+- **Administrator privileges required**: The game requires a high integrity level, so the launcher must also run as administrator and cannot start the game from a normal-privilege process.
+- **Limited Steam overlay**: Windows integrity-level restrictions may prevent the Steam overlay and F12 screenshots from working. Use a graphics-driver overlay or the game's built-in screenshot feature instead.
+- **Depends on client behavior**: The bypass relies on the current game client's launch verification logic. A game update may require re-validation or implementation changes.
 
-- 本项目源码采用 [MIT 许可证](LICENSE) 开源。
-- 项目内置提取的图标及游戏相关资产版权归属 **上海鹰角网络科技有限公司**（Shanghai Hypergryph Network Technology Co., Ltd.）所有。
+## License
 
+- This project's source code is released under the [MIT License](LICENSE).
+- The extracted icon and game-related assets bundled with the project are copyrighted by **Shanghai Hypergryph Network Technology Co., Ltd.**
